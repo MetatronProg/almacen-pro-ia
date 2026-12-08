@@ -1,10 +1,13 @@
-##Parte 1 de 5: Importaciones, rutas y esquemas estructurados de IA
+##Parte 1 de 10: Importaciones, Rutas, Aprendizaje de Líneas/Operaciones y Persistencia}
 import asyncio
+import csv
 import json
+import mimetypes
 import os
 import shutil
 import threading
 import uuid
+from datetime import datetime
 import certifi
 import flet as ft
 from google import genai
@@ -24,9 +27,11 @@ os.makedirs(IMG_DIR, exist_ok=True)
 
 INVENTARIO_FILE = os.path.join(DATA_DIR, "inventario_almacen.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config_almacen.json")
+APRENDIZAJE_FILE = os.path.join(DATA_DIR, "aprendizaje_ia.json")
 
 CATEGORIAS_BASE = [
     "Todas",
+    "Por resurtir",
     "Neumática y fluidos",
     "Sensores y cableado",
     "Control y potencia",
@@ -45,6 +50,8 @@ class ComponenteGeneradoIA(BaseModel):
     categoria: str
     ubicacion: str
     stock: int
+    stock_minimo: int
+    funcionamiento: str
     notas: str
 
 
@@ -52,45 +59,77 @@ class ListaComponentesIA(BaseModel):
     componentes: list[ComponenteGeneradoIA]
 
 
-def cargar_config() -> dict:
-    if os.path.exists(CONFIG_FILE):
+def cargar_json(ruta: str, defecto):
+    if os.path.exists(ruta):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            with open(ruta, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
-    return {"api_key": ""}
+    return defecto
+
+
+def guardar_json(ruta: str, datos):
+    try:
+        tmp_file = ruta + ".tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, ruta)
+    except Exception as e:
+        print(f"Error guardando {ruta}: {e}")
+
+
+def cargar_config() -> dict:
+    return cargar_json(CONFIG_FILE, {"api_key": "", "tema": "system"})
 
 
 def guardar_config(config: dict):
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Error guardando config: {e}")
+    guardar_json(CONFIG_FILE, config)
 
 
 def cargar_inventario() -> list[dict]:
-    if os.path.exists(INVENTARIO_FILE):
-        try:
-            with open(INVENTARIO_FILE, "r", encoding="utf-8") as f:
-                datos = json.load(f)
-                if isinstance(datos, list):
-                    return datos
-        except Exception:
-            pass
-    return []
+    datos = cargar_json(INVENTARIO_FILE, [])
+    return datos if isinstance(datos, list) else []
 
 
 def guardar_inventario(inventario: list[dict]):
-    try:
-        tmp_file = INVENTARIO_FILE + ".tmp"
-        with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(inventario, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_file, INVENTARIO_FILE)
-    except Exception as e:
-        print(f"Error guardando inventario: {e}")
-##Parte 2 de 5: Funciones de Gemini IA (Búsqueda + Generación rápida) y Tarjetas
+    guardar_json(INVENTARIO_FILE, inventario)
+
+
+def cargar_aprendizaje() -> dict:
+    return cargar_json(APRENDIZAJE_FILE, {"ejemplos": [], "reglas": []})
+
+
+def registrar_aprendizaje(codigo: str, nombre: str, categoria: str, funcionamiento: str = "", notas: str = ""):
+    """Guarda patrones de clasificación y aplicación en líneas/operaciones para mejorar a la IA."""
+    if not nombre or categoria in ("Todas", "Por resurtir"):
+        return
+    memoria = cargar_aprendizaje()
+    ejemplos = memoria.get("ejemplos", [])
+    nuevo = {
+        "codigo": codigo.strip(),
+        "nombre": nombre.strip(),
+        "categoria": categoria,
+        "funcionamiento": funcionamiento.strip()[:220],
+        "notas": notas.strip()[:120],
+    }
+    ejemplos = [e for e in ejemplos if e.get("codigo", "").lower() != nuevo["codigo"].lower()]
+    ejemplos.insert(0, nuevo)
+    memoria["ejemplos"] = ejemplos[:60]
+    guardar_json(APRENDIZAJE_FILE, memoria)
+
+
+def obtener_contexto_aprendido() -> str:
+    memoria = cargar_aprendizaje()
+    ejemplos = memoria.get("ejemplos", [])[:40]
+    if not ejemplos:
+        return ""
+    lineas = []
+    for e in ejemplos:
+        uso = f" | Uso en planta: {e['funcionamiento']}" if e.get("funcionamiento") else ""
+        lineas.append(f"- '{e['nombre']}' (Cod: {e['codigo']}) -> Familia: {e['categoria']}{uso}")
+    return "\nConocimiento aprendido de este almacén, sus líneas y operaciones:\n" + "\n".join(lineas) + "\n"
+##Parte 2 de 10: Funciones de Gemini IA (Sugerencias por Línea/Operación, Equivalentes y Alta Multimodal)
 def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> ResultadoBusquedaIA:
     client = genai.Client(api_key=api_key)
     resumen_inv = [
@@ -100,15 +139,22 @@ def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> 
             "nombre": it.get("nombre"),
             "categoria": it.get("categoria"),
             "ubicacion": it.get("ubicacion"),
-            "notas": it.get("notas"),
+            "stock": it.get("stock", 0),
+            "funcionamiento": it.get("funcionamiento", ""),
+            "notas": it.get("notas", ""),
         }
         for it in inventario
     ]
+    contexto = obtener_contexto_aprendido()
     prompt = (
-        f"Consulta del técnico de almacén: '{consulta}'.\n"
+        f"Eres el ingeniero asistente de este almacén industrial.{contexto}\n"
+        f"Consulta o solicitud del usuario: '{consulta}'.\n"
         f"Inventario disponible (JSON): {json.dumps(resumen_inv, ensure_ascii=False)}\n"
-        "Devuelve los IDs de los componentes que coincidan directa o funcionalmente con la necesidad "
-        "y una breve explicación en español."
+        "Instrucciones:\n"
+        "1. Si el usuario pide sugerencias para una línea, estación u operación (OP), revisa primero el campo "
+        "'funcionamiento' (donde dice en qué línea/OP se usa y con cuáles otras es compatible) y el conocimiento aprendido.\n"
+        "2. Devuelve los IDs de los componentes que apliquen directa o funcionalmente.\n"
+        "3. Da una explicación clara y práctica en español indicando qué componente usar, su stock y por qué es compatible."
     )
     resp = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -122,24 +168,75 @@ def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> 
     return ResultadoBusquedaIA.model_validate_json(resp.text)
 
 
-def generar_componentes_con_ia(api_key: str, instruccion: str) -> list[ComponenteGeneradoIA]:
+def buscar_equivalente_ia(api_key: str, item_agotado: dict, inventario: list[dict]) -> ResultadoBusquedaIA:
     client = genai.Client(api_key=api_key)
-    familias_validas = [c for c in CATEGORIAS_BASE if c != "Todas"]
+    disponibles = [
+        {
+            "id": it.get("id"),
+            "codigo": it.get("codigo"),
+            "nombre": it.get("nombre"),
+            "categoria": it.get("categoria"),
+            "ubicacion": it.get("ubicacion"),
+            "stock": it.get("stock", 0),
+            "funcionamiento": it.get("funcionamiento", ""),
+            "notas": it.get("notas", ""),
+        }
+        for it in inventario
+        if it.get("id") != item_agotado.get("id") and int(it.get("stock", 0)) > 0
+    ]
     prompt = (
-        "Eres un asistente experto en almacén industrial y mantenimiento.\n"
-        f"Instrucción rápida del usuario: '{instruccion}'.\n"
-        f"Familias/Categorías permitidas (DEBES elegir exactamente una de esta lista para cada item): {familias_validas}.\n"
-        "Extrae uno o varios componentes mencionados en la instrucción.\n"
-        "- codigo: número de parte, modelo o SKU (si no se indica, genera un código corto descriptivo).\n"
-        "- nombre: nombre técnico claro del componente.\n"
-        "- categoria: una de las familias permitidas según la naturaleza del componente.\n"
-        "- ubicacion: ubicación física si se menciona, o cadena vacía ''.\n"
-        "- stock: cantidad numérica entera (por defecto 1 si no se indica).\n"
-        "- notas: palabras clave técnicas útiles para futuras búsquedas.\n"
+        "El siguiente componente se quedó en STOCK 0 y se requiere un reemplazo funcional:\n"
+        f"Componente agotado: {json.dumps(item_agotado, ensure_ascii=False)}\n"
+        f"Componentes con stock disponible (>0): {json.dumps(disponibles, ensure_ascii=False)}\n"
+        "Selecciona los IDs de posibles sustitutos compatibles (considerando voltaje, función, medida y el campo "
+        "'funcionamiento' sobre líneas/operaciones compatibles) y explica brevemente qué considerar al instalarlo."
     )
     resp = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ResultadoBusquedaIA,
+            temperature=0.2,
+        ),
+    )
+    return ResultadoBusquedaIA.model_validate_json(resp.text)
+
+
+def generar_componentes_con_ia(api_key: str, instruccion: str, ruta_imagen: str = "") -> list[ComponenteGeneradoIA]:
+    client = genai.Client(api_key=api_key)
+    familias_validas = [c for c in CATEGORIAS_BASE if c not in ("Todas", "Por resurtir")]
+    contexto = obtener_contexto_aprendido()
+
+    prompt = (
+        "Eres un experto en gestión de almacén industrial y mantenimiento de líneas de producción.\n"
+        f"Familias permitidas (DEBES elegir exactamente una): {familias_validas}.\n"
+        f"{contexto}"
+        f"Instrucción o dictado del usuario: '{instruccion or 'Analiza la imagen adjunta y extrae los datos del componente'}'.\n"
+        "Si hay una imagen adjunta (etiqueta, caja, placa de datos o pieza), lee todos los códigos, marcas, "
+        "modelos, voltajes, presiones o especificaciones visibles.\n"
+        "Extrae uno o varios componentes:\n"
+        "- codigo: número de parte, modelo o SKU exacto.\n"
+        "- nombre: nombre técnico claro del componente.\n"
+        "- categoria: una de las familias permitidas respetando el criterio aprendido del almacén.\n"
+        "- ubicacion: ubicación física si se menciona, o ''.\n"
+        "- stock: cantidad entera (por defecto 1).\n"
+        "- stock_minimo: punto de reorden sugerido (por defecto 1).\n"
+        "- funcionamiento: en qué línea(s) y operación(es) (OP) se utiliza y con cuáles otras es compatible según lo indicado o aprendido.\n"
+        "- notas: especificaciones técnicas clave extraídas del texto o de la foto.\n"
+    )
+
+    contenidos = [prompt]
+    if ruta_imagen and os.path.exists(ruta_imagen):
+        mime_type, _ = mimetypes.guess_type(ruta_imagen)
+        mime_type = mime_type or "image/jpeg"
+        with open(ruta_imagen, "rb") as f:
+            img_bytes = f.read()
+        contenidos.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=contenidos,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=ListaComponentesIA,
@@ -148,9 +245,8 @@ def generar_componentes_con_ia(api_key: str, instruccion: str) -> list[Component
     )
     resultado = ListaComponentesIA.model_validate_json(resp.text)
     return resultado.componentes
-
-
-def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Card:
+##Parte 3 de 10: Tarjetas Visuales (Mostrando Líneas/Operaciones, Modo Oscuro y Stock Mínimo)
+def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar, on_equivalente) -> ft.Card:
     ruta_img = it.get("imagen", "")
     tiene_img = bool(ruta_img and os.path.exists(ruta_img))
     miniatura = (
@@ -159,22 +255,105 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
         else ft.Container(
             width=64,
             height=64,
-            bgcolor=ft.Colors.BLUE_GREY_50,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
             border_radius=8,
             alignment=ft.Alignment.CENTER,
-            content=ft.Icon(ft.Icons.MEMORY, color=ft.Colors.BLUE_GREY_300),
+            content=ft.Icon(ft.Icons.MEMORY, color=ft.Colors.PRIMARY),
         )
     )
 
     stock_actual = int(it.get("stock", 0))
-    color_stock = ft.Colors.GREEN_700 if stock_actual > 0 else ft.Colors.RED_700
+    stock_min = int(it.get("stock_minimo", 1))
+    es_agotado = stock_actual == 0
+    es_bajo = stock_actual <= stock_min
+
+    color_stock = ft.Colors.RED_600 if es_bajo else ft.Colors.GREEN_600
+
+    badges = [
+        ft.Container(
+            bgcolor=ft.Colors.PRIMARY_CONTAINER,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+            border_radius=6,
+            content=ft.Text(
+                it.get("codigo", ""),
+                size=11,
+                weight=ft.FontWeight.BOLD,
+                color=ft.Colors.ON_PRIMARY_CONTAINER,
+            ),
+        )
+    ]
+
+    if es_bajo:
+        badges.append(
+            ft.Container(
+                bgcolor=ft.Colors.RED_700,
+                padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                border_radius=6,
+                content=ft.Text(
+                    "AGOTADO" if es_agotado else "STOCK BAJO",
+                    size=10,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.WHITE,
+                ),
+            )
+        )
+
+    fila_inferior_derecha = []
+    if es_agotado:
+        fila_inferior_derecha.append(
+            ft.IconButton(
+                ft.Icons.FIND_REPLACE,
+                icon_color=ft.Colors.INDIGO_500,
+                tooltip="Buscar equivalente con IA",
+                on_click=lambda e, item=it: on_equivalente(item),
+            )
+        )
+    fila_inferior_derecha.extend(
+        [
+            ft.IconButton(
+                ft.Icons.EDIT,
+                icon_color=ft.Colors.BLUE_600,
+                tooltip="Editar",
+                on_click=lambda e, item=it: on_editar(item),
+            ),
+            ft.IconButton(
+                ft.Icons.DELETE_OUTLINE,
+                icon_color=ft.Colors.RED_600,
+                tooltip="Eliminar",
+                on_click=lambda e, iid=it["id"]: on_borrar(iid),
+            ),
+        ]
+    )
+
+    funcionamiento_txt = it.get("funcionamiento", "").strip()
+    bloque_funcionamiento = ft.Container(
+        visible=bool(funcionamiento_txt),
+        bgcolor=ft.Colors.SECONDARY_CONTAINER,
+        padding=ft.Padding.symmetric(horizontal=8, vertical=5),
+        border_radius=8,
+        content=ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Icon(ft.Icons.PRECISION_MANUFACTURING, size=15, color=ft.Colors.ON_SECONDARY_CONTAINER),
+                ft.Text(
+                    funcionamiento_txt,
+                    size=12,
+                    expand=True,
+                    weight=ft.FontWeight.W_500,
+                    color=ft.Colors.ON_SECONDARY_CONTAINER,
+                ),
+            ],
+        ),
+    )
 
     return ft.Card(
         elevation=2,
         content=ft.Container(
             padding=ft.Padding.all(12),
-            bgcolor=ft.Colors.WHITE,
+            bgcolor=ft.Colors.SURFACE,
             border_radius=12,
+            border=ft.Border.all(1, ft.Colors.RED_400) if es_bajo else None,
             content=ft.Column(
                 spacing=8,
                 controls=[
@@ -185,26 +364,16 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                             miniatura,
                             ft.Column(
                                 expand=True,
-                                spacing=3,
+                                spacing=4,
                                 controls=[
                                     ft.Row(
                                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                         controls=[
-                                            ft.Container(
-                                                bgcolor=ft.Colors.BLUE_50,
-                                                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                                                border_radius=6,
-                                                content=ft.Text(
-                                                    it.get("codigo", ""),
-                                                    size=11,
-                                                    weight=ft.FontWeight.BOLD,
-                                                    color=ft.Colors.BLUE_800,
-                                                ),
-                                            ),
+                                            ft.Row(spacing=4, controls=badges),
                                             ft.Text(
                                                 it.get("categoria", ""),
                                                 size=11,
-                                                color=ft.Colors.GREY_600,
+                                                color=ft.Colors.ON_SURFACE_VARIANT,
                                             ),
                                         ],
                                     ),
@@ -212,7 +381,7 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                                         it.get("nombre", ""),
                                         size=15,
                                         weight=ft.FontWeight.BOLD,
-                                        color=ft.Colors.BLACK,
+                                        color=ft.Colors.ON_SURFACE,
                                     ),
                                     ft.Row(
                                         spacing=4,
@@ -221,7 +390,7 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                                             ft.Text(
                                                 it.get("ubicacion") or "Sin ubicación",
                                                 size=12,
-                                                color=ft.Colors.GREY_700,
+                                                color=ft.Colors.ON_SURFACE_VARIANT,
                                             ),
                                         ],
                                     ),
@@ -229,10 +398,11 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                             ),
                         ],
                     ),
+                    bloque_funcionamiento,
                     ft.Text(
                         it.get("notas", ""),
                         size=12,
-                        color=ft.Colors.GREY_600,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
                         visible=bool(it.get("notas")),
                     ),
                     ft.Divider(height=1),
@@ -240,7 +410,7 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
                             ft.Row(
-                                spacing=4,
+                                spacing=2,
                                 controls=[
                                     ft.IconButton(
                                         ft.Icons.REMOVE_CIRCLE_OUTLINE,
@@ -248,10 +418,10 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                                         on_click=lambda e, iid=it["id"]: on_stock(iid, -1),
                                     ),
                                     ft.Text(
-                                        f"Stock: {stock_actual}",
+                                        f"Stock: {stock_actual} (Mín: {stock_min})",
                                         weight=ft.FontWeight.BOLD,
                                         color=color_stock,
-                                        size=13,
+                                        size=12,
                                     ),
                                     ft.IconButton(
                                         ft.Icons.ADD_CIRCLE_OUTLINE,
@@ -260,30 +430,14 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar) -> ft.Car
                                     ),
                                 ],
                             ),
-                            ft.Row(
-                                spacing=0,
-                                controls=[
-                                    ft.IconButton(
-                                        ft.Icons.EDIT,
-                                        icon_color=ft.Colors.BLUE_700,
-                                        tooltip="Editar",
-                                        on_click=lambda e, item=it: on_editar(item),
-                                    ),
-                                    ft.IconButton(
-                                        ft.Icons.DELETE_OUTLINE,
-                                        icon_color=ft.Colors.RED_600,
-                                        tooltip="Eliminar",
-                                        on_click=lambda e, iid=it["id"]: on_borrar(iid),
-                                    ),
-                                ],
-                            ),
+                            ft.Row(spacing=0, controls=fila_inferior_derecha),
                         ],
                     ),
                 ],
             ),
         ),
     )
-##Parte 3 de 5: Clase AlmacenApp, controles y ventanas emergentes (incluyendo Modal Alta Rápida IA)
+##Parte 4 de 10: Inicio de AlmacenApp, Controles y Modales 1 y 2
 class AlmacenApp:
     def __init__(self, page: ft.Page):
         self.page = page
@@ -293,6 +447,7 @@ class AlmacenApp:
         self.texto_busqueda = ""
         self.ids_filtrados_ia = None
         self.ruta_imagen_temporal = ""
+        self.ruta_imagen_ia = ""
         self.id_en_edicion = None
         self.id_a_eliminar = None
 
@@ -303,20 +458,14 @@ class AlmacenApp:
 
     def configurar_pagina(self):
         self.page.title = "Almacén Pro IA"
-        self.page.theme_mode = ft.ThemeMode.SYSTEM  # <--- Se adapta al sistema Android
-        self.page.padding = 0
-
-    def alternar_tema(self, e):
-        if self.page.theme_mode == ft.ThemeMode.SYSTEM:
+        tema = self.config.get("tema", "system")
+        if tema == "dark":
             self.page.theme_mode = ft.ThemeMode.DARK
-            self.mostrar_mensaje("Modo Oscuro activado")
-        elif self.page.theme_mode == ft.ThemeMode.DARK:
+        elif tema == "light":
             self.page.theme_mode = ft.ThemeMode.LIGHT
-            self.mostrar_mensaje("Modo Claro activado")
         else:
             self.page.theme_mode = ft.ThemeMode.SYSTEM
-            self.mostrar_mensaje("Tema automático del sistema")
-        self.page.update()
+        self.page.padding = 0
 
     def mostrar_mensaje(self, texto: str, color: str = ft.Colors.BLUE_GREY_800):
         sb = ft.SnackBar(
@@ -338,10 +487,9 @@ class AlmacenApp:
         self.page.drawer = self.drawer
 
         self.txt_buscar = ft.TextField(
-            hint_text="Buscar por código, nombre, ubicación...",
+            hint_text="Buscar o pedir sugerencia (ej. sensor para OP 20 línea 3)...",
             prefix_icon=ft.Icons.SEARCH,
             border_radius=12,
-            bgcolor=ft.Colors.WHITE,
             expand=True,
             dense=True,
             on_change=self.actualizar_busqueda_texto,
@@ -349,7 +497,7 @@ class AlmacenApp:
 
         self.btn_ia = ft.IconButton(
             icon=ft.Icons.AUTO_AWESOME,
-            tooltip="Buscar con Inteligencia Artificial",
+            tooltip="Consultar / Pedir sugerencia a la IA",
             bgcolor=ft.Colors.INDIGO_600,
             icon_color=ft.Colors.WHITE,
             on_click=self.buscar_con_ia,
@@ -357,8 +505,8 @@ class AlmacenApp:
 
         self.banner_ia = ft.Container(
             visible=False,
-            bgcolor=ft.Colors.INDIGO_50,
-            border=ft.Border.all(1, ft.Colors.INDIGO_200),
+            bgcolor=ft.Colors.PRIMARY_CONTAINER,
+            border=ft.Border.all(1, ft.Colors.PRIMARY),
             border_radius=10,
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             margin=ft.Margin.symmetric(horizontal=12, vertical=4),
@@ -368,7 +516,7 @@ class AlmacenApp:
             "0 componentes",
             size=13,
             weight=ft.FontWeight.W_500,
-            color=ft.Colors.GREY_700,
+            color=ft.Colors.ON_SURFACE_VARIANT,
         )
 
         self.lista_componentes = ft.ListView(
@@ -376,9 +524,9 @@ class AlmacenApp:
             spacing=10,
             padding=ft.Padding.all(12),
         )
-
+##Parte 5 de 10: Modales (API Key, Edición con Funcionamiento, Borrado y Alta Rápida IA)
+# --- SECCIÓN DE MODALES ---
     def crear_modales(self):
-        # 1. Modal API Key
         self.txt_api_key = ft.TextField(
             label="Google Gemini API Key",
             value=self.config.get("api_key", ""),
@@ -401,7 +549,6 @@ class AlmacenApp:
             ],
         )
 
-        # 2. Modal Agregar / Editar Componente (con vigilancia de duplicados)
         self.txt_codigo = ft.TextField(
             label="Código / Número de parte *",
             dense=True,
@@ -414,28 +561,48 @@ class AlmacenApp:
         )
         self.txt_nombre = ft.TextField(label="Nombre del componente *", dense=True)
         self.dd_categoria = ft.Dropdown(
-            label="Categoría",
+            label="Familia / Categoría",
             dense=True,
-            options=[ft.dropdown.Option(c) for c in CATEGORIAS_BASE if c != "Todas"],
-            value=CATEGORIAS_BASE[1],
+            options=[
+                ft.dropdown.Option(c)
+                for c in CATEGORIAS_BASE
+                if c not in ("Todas", "Por resurtir")
+            ],
+            value=CATEGORIAS_BASE[2],
         )
         self.txt_ubicacion = ft.TextField(label="Ubicación (ej. Pasillo A, Caja 3)", dense=True)
         self.txt_stock = ft.TextField(
             label="Stock actual",
             value="1",
             keyboard_type=ft.KeyboardType.NUMBER,
+            expand=True,
+            dense=True,
+        )
+        self.txt_stock_min = ft.TextField(
+            label="Stock mínimo",
+            value="1",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            expand=True,
+            dense=True,
+        )
+        self.txt_funcionamiento = ft.TextField(
+            label="Notas de funcionamiento (Líneas y Operaciones)",
+            hint_text="Ej: Se usa en OP 20 Línea 3. Funcional también en OP 40 Línea 1 y Línea 2.",
+            multiline=True,
+            min_lines=2,
+            max_lines=4,
             dense=True,
         )
         self.txt_notas = ft.TextField(
-            label="Palabras clave / Notas técnicas",
+            label="Especificaciones técnicas / Palabras clave",
             multiline=True,
             min_lines=2,
             max_lines=3,
             dense=True,
         )
-        self.lbl_imagen_estado = ft.Text("Sin imagen seleccionada", size=12, color=ft.Colors.GREY_600)
+        self.lbl_imagen_estado = ft.Text("Sin imagen", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.img_preview = ft.Image(
-            src="", width=100, height=100, fit=ft.BoxFit.COVER, visible=False, border_radius=8
+            src="", width=90, height=90, fit=ft.BoxFit.COVER, visible=False, border_radius=8
         )
 
         self.dlg_edicion = ft.AlertDialog(
@@ -452,13 +619,14 @@ class AlmacenApp:
                         self.txt_nombre,
                         self.dd_categoria,
                         self.txt_ubicacion,
-                        self.txt_stock,
+                        ft.Row(controls=[self.txt_stock, self.txt_stock_min], spacing=8),
+                        self.txt_funcionamiento,
                         self.txt_notas,
                         ft.Row(
                             controls=[
                                 ft.Button(
-                                    "Foto / Galería",
-                                    icon=ft.Icons.IMAGE,
+                                    "Cámara / Galería",
+                                    icon=ft.Icons.CAMERA_ALT,
                                     on_click=self.seleccionar_imagen,
                                 ),
                                 self.lbl_imagen_estado,
@@ -475,7 +643,6 @@ class AlmacenApp:
             ],
         )
 
-        # 3. Modal Confirmar Eliminación
         self.dlg_borrar = ft.AlertDialog(
             modal=True,
             title=ft.Text("Eliminar componente"),
@@ -491,23 +658,26 @@ class AlmacenApp:
             ],
         )
 
-        # 4. Modal Alta Rápida con IA
         self.txt_prompt_ia = ft.TextField(
-            label="Instrucción rápida",
-            hint_text="Ej: Sensor inductivo Omron E2E-X5ME1, 3 pzas en gaveta 4",
+            label="Dictar por voz o escribir (incluye línea/OP)",
+            hint_text="Ej: Sensor Omron E2E-X5ME1, 3 pzas en rack B, usado en OP 10 línea 2 y compatible con línea 4",
             multiline=True,
-            min_lines=3,
-            max_lines=5,
+            min_lines=2,
+            max_lines=4,
+        )
+        self.lbl_foto_ia = ft.Text("Sin foto de etiqueta", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.img_preview_ia = ft.Image(
+            src="", width=90, height=90, fit=ft.BoxFit.COVER, visible=False, border_radius=8
         )
         self.progreso_creacion_ia = ft.Row(
             visible=False,
             controls=[
                 ft.ProgressRing(width=18, height=18, stroke_width=2),
-                ft.Text("Generando y clasificando...", size=13),
+                ft.Text("Analizando y aprendiendo datos...", size=13),
             ],
         )
         self.btn_generar_ia = ft.Button(
-            "Crear y Guardar",
+            "Extraer y Guardar",
             icon=ft.Icons.AUTO_AWESOME,
             bgcolor=ft.Colors.INDIGO_600,
             color=ft.Colors.WHITE,
@@ -515,20 +685,32 @@ class AlmacenApp:
         )
         self.dlg_rapido_ia = ft.AlertDialog(
             modal=True,
-            title=ft.Text("Alta Rápida con IA"),
+            title=ft.Text("Alta Rápida IA (Voz / Foto)"),
             content=ft.Container(
                 width=360,
                 content=ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
                     tight=True,
                     spacing=10,
                     controls=[
                         ft.Text(
-                            "Describa uno o varios componentes con su número de parte. "
-                            "La IA extraerá los datos y asignará su familia automáticamente:",
+                            "Dicta o adjunta foto de la etiqueta. Menciona en qué línea/operación se usa para que la IA lo aprenda:",
                             size=12,
-                            color=ft.Colors.GREY_700,
+                            color=ft.Colors.ON_SURFACE_VARIANT,
                         ),
                         self.txt_prompt_ia,
+                        ft.Row(
+                            controls=[
+                                ft.Button(
+                                    "Foto / Etiqueta",
+                                    icon=ft.Icons.CAMERA_ALT,
+                                    on_click=self.seleccionar_imagen_ia,
+                                ),
+                                self.lbl_foto_ia,
+                            ],
+                            wrap=True,
+                        ),
+                        self.img_preview_ia,
                         self.progreso_creacion_ia,
                     ],
                 ),
@@ -538,7 +720,8 @@ class AlmacenApp:
                 self.btn_generar_ia,
             ],
         )
-##    
+##Parte 6 de 10: Menú Lateral, Tema y Exportación a CSV (~115 líneas)
+# --- PARTE 6: MENÚ LATERAL, TEMA Y EXPORTAR CSV ---
     def construir_drawer(self):
         items = [
             ft.Container(
@@ -548,7 +731,7 @@ class AlmacenApp:
                     controls=[
                         ft.Icon(ft.Icons.INVENTORY_2, color=ft.Colors.WHITE, size=32),
                         ft.Text("Almacén Pro IA", color=ft.Colors.WHITE, size=18, weight=ft.FontWeight.BOLD),
-                        ft.Text("Categorías de inventario", color=ft.Colors.BLUE_100, size=12),
+                        ft.Text("Gestión inteligente por línea y OP", color=ft.Colors.BLUE_100, size=12),
                     ],
                     spacing=4,
                 ),
@@ -557,16 +740,21 @@ class AlmacenApp:
         ]
         for cat in CATEGORIAS_BASE:
             seleccionada = cat == self.categoria_actual
+            icono = ft.Icons.FOLDER
+            color_ico = ft.Colors.PRIMARY if seleccionada else ft.Colors.ON_SURFACE_VARIANT
+            if cat == "Todas":
+                icono = ft.Icons.ALL_INBOX
+            elif cat == "Por resurtir":
+                icono = ft.Icons.WARNING_AMBER_ROUNDED
+                color_ico = ft.Colors.RED_600
+
             items.append(
                 ft.ListTile(
-                    leading=ft.Icon(
-                        ft.Icons.FOLDER if cat != "Todas" else ft.Icons.ALL_INBOX,
-                        color=ft.Colors.BLUE_700 if seleccionada else ft.Colors.GREY_600,
-                    ),
+                    leading=ft.Icon(icono, color=color_ico),
                     title=ft.Text(
                         cat,
                         weight=ft.FontWeight.BOLD if seleccionada else ft.FontWeight.NORMAL,
-                        color=ft.Colors.BLUE_800 if seleccionada else ft.Colors.BLACK,
+                        color=ft.Colors.PRIMARY if seleccionada else ft.Colors.ON_SURFACE,
                     ),
                     selected=seleccionada,
                     on_click=lambda e, c=cat: self.page.run_task(self.seleccionar_categoria, c),
@@ -575,14 +763,21 @@ class AlmacenApp:
         items.append(ft.Divider())
         items.append(
             ft.ListTile(
-                leading=ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.INDIGO_700),
-                title=ft.Text("Alta rápida con IA"),
+                leading=ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.INDIGO_500),
+                title=ft.Text("Alta rápida IA (Voz / Foto)"),
                 on_click=self.abrir_modal_rapido_ia,
             )
         )
         items.append(
             ft.ListTile(
-                leading=ft.Icon(ft.Icons.KEY, color=ft.Colors.AMBER_800),
+                leading=ft.Icon(ft.Icons.TABLE_VIEW, color=ft.Colors.GREEN_600),
+                title=ft.Text("Exportar inventario a CSV (Excel)"),
+                on_click=self.exportar_csv,
+            )
+        )
+        items.append(
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.KEY, color=ft.Colors.AMBER_700),
                 title=ft.Text("Configurar API Key Gemini"),
                 on_click=self.abrir_modal_api,
             )
@@ -604,7 +799,49 @@ class AlmacenApp:
         self.construir_drawer()
         self.renderizar_lista()
 
-    # --- Eventos Modal API ---
+    def alternar_tema(self, e):
+        if self.page.theme_mode == ft.ThemeMode.SYSTEM:
+            self.page.theme_mode = ft.ThemeMode.DARK
+            self.config["tema"] = "dark"
+            msg = "Modo Oscuro activado"
+        elif self.page.theme_mode == ft.ThemeMode.DARK:
+            self.page.theme_mode = ft.ThemeMode.LIGHT
+            self.config["tema"] = "light"
+            msg = "Modo Claro activado"
+        else:
+            self.page.theme_mode = ft.ThemeMode.SYSTEM
+            self.config["tema"] = "system"
+            msg = "Tema automático del sistema"
+        guardar_config(self.config)
+        self.page.update()
+        self.mostrar_mensaje(msg)
+
+    async def exportar_csv(self, e=None):
+        await self.cerrar_drawer()
+        if not self.inventario:
+            self.mostrar_mensaje("No hay datos para exportar", ft.Colors.ORANGE_800)
+            return
+        fecha = datetime.now().strftime("%Y%m%d_%H%M")
+        ruta_csv = os.path.join(DATA_DIR, f"inventario_{fecha}.csv")
+        try:
+            with open(ruta_csv, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "Código", "Nombre", "Familia", "Ubicación",
+                    "Stock", "Stock Mínimo", "Funcionamiento (Líneas/OP)", "Notas",
+                ])
+                for it in self.inventario:
+                    writer.writerow([
+                        it.get("codigo", ""), it.get("nombre", ""),
+                        it.get("categoria", ""), it.get("ubicacion", ""),
+                        it.get("stock", 0), it.get("stock_minimo", 1),
+                        it.get("funcionamiento", ""), it.get("notas", ""),
+                    ])
+            self.mostrar_mensaje(f"CSV guardado en: {ruta_csv}", ft.Colors.GREEN_700)
+        except Exception as ex:
+            self.mostrar_mensaje(f"Error exportando CSV: {ex}", ft.Colors.RED_700)
+##Parte 7 de 10: Modal API Key, Vigilancia de Duplicados y Edición Manual (~125 líneas)
+# --- PARTE 7: API KEY, DUPLICADOS Y EDICIÓN MANUAL ---
     async def abrir_modal_api(self, e=None):
         await self.cerrar_drawer()
         self.txt_api_key.value = self.config.get("api_key", "")
@@ -624,7 +861,6 @@ class AlmacenApp:
         self.page.update()
         self.mostrar_mensaje("API Key guardada correctamente", ft.Colors.GREEN_700)
 
-    # --- Vigilancia de Números de Parte Repetidos ---
     def es_codigo_repetido(self, codigo: str, ignorar_id: str = None) -> dict | None:
         codigo_limpio = codigo.strip().lower()
         if not codigo_limpio:
@@ -651,7 +887,6 @@ class AlmacenApp:
             self.txt_codigo.error_text = None
         self.page.update()
 
-    # --- Eventos Imagen y Modal Edición ---
     async def seleccionar_imagen(self, e):
         archivos = await self.file_picker.pick_files(
             allow_multiple=False,
@@ -664,8 +899,8 @@ class AlmacenApp:
             try:
                 shutil.copy2(origen, destino)
                 self.ruta_imagen_temporal = destino
-                self.lbl_imagen_estado.value = f"Imagen cargada: {archivos[0].name}"
-                self.lbl_imagen_estado.color = ft.Colors.GREEN_700
+                self.lbl_imagen_estado.value = f"Cargada: {archivos[0].name}"
+                self.lbl_imagen_estado.color = ft.Colors.GREEN_600
                 self.img_preview.src = destino
                 self.img_preview.visible = True
                 self.page.update()
@@ -675,40 +910,43 @@ class AlmacenApp:
     def abrir_modal_edicion(self, item: dict = None):
         self.txt_codigo.error_text = None
         self.contenedor_codigo.offset = ft.Offset(0, 0)
+        familias = [c for c in CATEGORIAS_BASE if c not in ("Todas", "Por resurtir")]
 
         if item:
             self.id_en_edicion = item.get("id")
             self.dlg_edicion.title = ft.Text("Editar Componente")
             self.txt_codigo.value = item.get("codigo", "")
             self.txt_nombre.value = item.get("nombre", "")
-            self.dd_categoria.value = item.get("categoria", CATEGORIAS_BASE[1])
+            self.dd_categoria.value = item.get("categoria") if item.get("categoria") in familias else familias[0]
             self.txt_ubicacion.value = item.get("ubicacion", "")
             self.txt_stock.value = str(item.get("stock", 0))
+            self.txt_stock_min.value = str(item.get("stock_minimo", 1))
+            self.txt_funcionamiento.value = item.get("funcionamiento", "")
             self.txt_notas.value = item.get("notas", "")
             self.ruta_imagen_temporal = item.get("imagen", "")
             if self.ruta_imagen_temporal and os.path.exists(self.ruta_imagen_temporal):
-                self.lbl_imagen_estado.value = "Imagen actual cargada"
-                self.lbl_imagen_estado.color = ft.Colors.GREEN_700
+                self.lbl_imagen_estado.value = "Imagen cargada"
+                self.lbl_imagen_estado.color = ft.Colors.GREEN_600
                 self.img_preview.src = self.ruta_imagen_temporal
                 self.img_preview.visible = True
             else:
                 self.lbl_imagen_estado.value = "Sin imagen"
-                self.lbl_imagen_estado.color = ft.Colors.GREY_600
+                self.lbl_imagen_estado.color = ft.Colors.ON_SURFACE_VARIANT
                 self.img_preview.visible = False
         else:
             self.id_en_edicion = None
             self.dlg_edicion.title = ft.Text("Nuevo Componente")
             self.txt_codigo.value = ""
             self.txt_nombre.value = ""
-            self.dd_categoria.value = (
-                self.categoria_actual if self.categoria_actual != "Todas" else CATEGORIAS_BASE[1]
-            )
+            self.dd_categoria.value = self.categoria_actual if self.categoria_actual in familias else familias[0]
             self.txt_ubicacion.value = ""
             self.txt_stock.value = "1"
+            self.txt_stock_min.value = "1"
+            self.txt_funcionamiento.value = ""
             self.txt_notas.value = ""
             self.ruta_imagen_temporal = ""
-            self.lbl_imagen_estado.value = "Sin imagen seleccionada"
-            self.lbl_imagen_estado.color = ft.Colors.GREY_600
+            self.lbl_imagen_estado.value = "Sin imagen"
+            self.lbl_imagen_estado.color = ft.Colors.ON_SURFACE_VARIANT
             self.img_preview.visible = False
 
         if self.dlg_edicion not in self.page.overlay:
@@ -732,25 +970,29 @@ class AlmacenApp:
             self.txt_codigo.error_text = f"¡Duplicado! Ya existe en '{repetido.get('nombre', '')}'"
             self.page.update()
             self.page.run_task(self.vibrar_campo_codigo)
-            self.mostrar_mensaje(
-                f"El número de parte '{codigo}' ya está registrado",
-                ft.Colors.RED_700,
-            )
+            self.mostrar_mensaje(f"El número de parte '{codigo}' ya está registrado", ft.Colors.RED_700)
             return
 
         try:
-            stock_val = int(self.txt_stock.value.strip() or "0")
+            stock_val = max(0, int(self.txt_stock.value.strip() or "0"))
+            stock_min_val = max(0, int(self.txt_stock_min.value.strip() or "1"))
         except ValueError:
-            stock_val = 0
+            stock_val, stock_min_val = 0, 1
+
+        categoria_elegida = self.dd_categoria.value or CATEGORIAS_BASE[2]
+        func_val = self.txt_funcionamiento.value.strip()
+        notas_val = self.txt_notas.value.strip()
 
         item_data = {
             "id": self.id_en_edicion or uuid.uuid4().hex,
             "codigo": codigo,
             "nombre": nombre,
-            "categoria": self.dd_categoria.value or CATEGORIAS_BASE[1],
+            "categoria": categoria_elegida,
             "ubicacion": self.txt_ubicacion.value.strip(),
             "stock": stock_val,
-            "notas": self.txt_notas.value.strip(),
+            "stock_minimo": stock_min_val,
+            "funcionamiento": func_val,
+            "notas": notas_val,
             "imagen": self.ruta_imagen_temporal,
         }
 
@@ -759,17 +1001,18 @@ class AlmacenApp:
                 if item.get("id") == self.id_en_edicion:
                     self.inventario[idx] = item_data
                     break
-            msg = "Componente actualizado"
+            msg = "Componente actualizado (IA aprendió su uso en línea/OP)"
         else:
             self.inventario.insert(0, item_data)
-            msg = "Componente agregado"
+            msg = "Componente agregado y aprendido por la IA"
 
+        registrar_aprendizaje(codigo, nombre, categoria_elegida, func_val, notas_val)
         guardar_inventario(self.inventario)
         self.dlg_edicion.open = False
         self.renderizar_lista()
         self.mostrar_mensaje(msg, ft.Colors.GREEN_700)
-##Parte 5 de 5: Alta Rápida con IA, Borrado, Stock, Búsqueda, Interfaz y Arranque
-    # --- Eventos Alta Rápida con IA ---
+##Parte 8 de 10: Alta Rápida Multimodal con IA (Voz / Foto) (~110 líneas)
+# --- PARTE 8: ALTA RÁPIDA CON IA (VOZ Y FOTO) ---
     async def abrir_modal_rapido_ia(self, e=None):
         await self.cerrar_drawer()
         api_key = self.config.get("api_key", "").strip()
@@ -778,6 +1021,10 @@ class AlmacenApp:
             await self.abrir_modal_api()
             return
         self.txt_prompt_ia.value = ""
+        self.ruta_imagen_ia = ""
+        self.lbl_foto_ia.value = "Sin foto de etiqueta"
+        self.lbl_foto_ia.color = ft.Colors.ON_SURFACE_VARIANT
+        self.img_preview_ia.visible = False
         self.progreso_creacion_ia.visible = False
         self.btn_generar_ia.disabled = False
         if self.dlg_rapido_ia not in self.page.overlay:
@@ -789,10 +1036,31 @@ class AlmacenApp:
         self.dlg_rapido_ia.open = False
         self.page.update()
 
+    async def seleccionar_imagen_ia(self, e):
+        archivos = await self.file_picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.IMAGE,
+        )
+        if archivos and len(archivos) > 0 and archivos[0].path:
+            origen = archivos[0].path
+            ext = os.path.splitext(origen)[1] or ".jpg"
+            destino = os.path.join(IMG_DIR, f"img_{uuid.uuid4().hex}{ext}")
+            try:
+                shutil.copy2(origen, destino)
+                self.ruta_imagen_ia = destino
+                self.lbl_foto_ia.value = f"Foto lista: {archivos[0].name}"
+                self.lbl_foto_ia.color = ft.Colors.GREEN_600
+                self.img_preview_ia.src = destino
+                self.img_preview_ia.visible = True
+                self.page.update()
+            except Exception as ex:
+                self.mostrar_mensaje(f"Error al cargar foto: {ex}", ft.Colors.RED_700)
+
     def ejecutar_creacion_ia(self, e):
         instruccion = self.txt_prompt_ia.value.strip()
-        if not instruccion:
-            self.mostrar_mensaje("Escriba qué componente desea crear", ft.Colors.ORANGE_800)
+        foto = self.ruta_imagen_ia
+        if not instruccion and not foto:
+            self.mostrar_mensaje("Dicta/escribe un componente o adjunta una foto", ft.Colors.ORANGE_800)
             return
 
         api_key = self.config.get("api_key", "").strip()
@@ -802,12 +1070,12 @@ class AlmacenApp:
 
         def tarea_generar():
             try:
-                nuevos = generar_componentes_con_ia(api_key, instruccion)
-                familias_validas = set(CATEGORIAS_BASE) - {"Todas"}
+                nuevos = generar_componentes_con_ia(api_key, instruccion, foto)
+                familias_validas = set(CATEGORIAS_BASE) - {"Todas", "Por resurtir"}
                 agregados = 0
                 duplicados = []
 
-                for comp in nuevos:
+                for idx, comp in enumerate(nuevos):
                     cod = comp.codigo.strip()
                     nom = comp.nombre.strip()
                     if not cod or not nom:
@@ -815,7 +1083,10 @@ class AlmacenApp:
                     if self.es_codigo_repetido(cod):
                         duplicados.append(cod)
                         continue
-                    cat = comp.categoria if comp.categoria in familias_validas else CATEGORIAS_BASE[1]
+                    cat = comp.categoria if comp.categoria in familias_validas else CATEGORIAS_BASE[2]
+                    img_asignada = foto if idx == 0 else ""
+                    func_txt = comp.funcionamiento.strip()
+                    notas_txt = comp.notas.strip()
                     item_data = {
                         "id": uuid.uuid4().hex,
                         "codigo": cod,
@@ -823,10 +1094,13 @@ class AlmacenApp:
                         "categoria": cat,
                         "ubicacion": comp.ubicacion.strip(),
                         "stock": max(0, int(comp.stock)),
-                        "notas": comp.notas.strip(),
-                        "imagen": "",
+                        "stock_minimo": max(0, int(comp.stock_minimo)),
+                        "funcionamiento": func_txt,
+                        "notas": notas_txt,
+                        "imagen": img_asignada,
                     }
                     self.inventario.insert(0, item_data)
+                    registrar_aprendizaje(cod, nom, cat, func_txt, notas_txt)
                     agregados += 1
 
                 if agregados > 0:
@@ -839,7 +1113,7 @@ class AlmacenApp:
                     self.mostrar_mensaje(f"¡{agregados} componente(s) creados con IA!", ft.Colors.GREEN_700)
                 elif agregados > 0 and duplicados:
                     self.mostrar_mensaje(
-                        f"Creados: {agregados}. Omitidos por código repetido: {', '.join(duplicados)}",
+                        f"Creados: {agregados}. Omitidos por duplicados: {', '.join(duplicados)}",
                         ft.Colors.ORANGE_800,
                     )
                 elif duplicados:
@@ -850,15 +1124,15 @@ class AlmacenApp:
                 else:
                     self.mostrar_mensaje("La IA no detectó componentes válidos", ft.Colors.ORANGE_800)
             except Exception as ex:
-                self.mostrar_mensaje(f"Error al generar con IA: {ex}", ft.Colors.RED_700)
+                self.mostrar_mensaje(f"Error IA: {ex}", ft.Colors.RED_700)
             finally:
                 self.btn_generar_ia.disabled = False
                 self.progreso_creacion_ia.visible = False
                 self.page.update()
 
         threading.Thread(target=tarea_generar, daemon=True).start()
-
-    # --- Eventos Borrado y Stock ---
+##Parte 9 de 10: Borrado, Control de Stock y Equivalentes IA (~85 líneas)
+# --- PARTE 9: BORRADO, STOCK Y EQUIVALENTES IA ---
     def solicitar_borrado(self, item_id: str):
         self.id_a_eliminar = item_id
         if self.dlg_borrar not in self.page.overlay:
@@ -887,7 +1161,45 @@ class AlmacenApp:
         guardar_inventario(self.inventario)
         self.renderizar_lista()
 
-    # --- Búsqueda Normal e IA ---
+    def ejecutar_busqueda_equivalente(self, item_agotado: dict):
+        api_key = self.config.get("api_key", "").strip()
+        if not api_key:
+            self.mostrar_mensaje("Configure su API Key para buscar equivalentes", ft.Colors.RED_700)
+            return
+        self.banner_ia.visible = True
+        self.banner_ia.content = ft.Row(
+            controls=[
+                ft.ProgressRing(width=16, height=16, stroke_width=2),
+                ft.Text(f"Buscando equivalente para {item_agotado.get('codigo', '')}...", size=13),
+            ]
+        )
+        self.page.update()
+
+        def tarea_eq():
+            try:
+                res = buscar_equivalente_ia(api_key, item_agotado, self.inventario)
+                self.ids_filtrados_ia = set(res.ids_relevantes)
+                self.banner_ia.content = ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text(
+                            f"Equivalente IA: {res.explicacion}",
+                            size=12,
+                            expand=True,
+                            color=ft.Colors.ON_PRIMARY_CONTAINER,
+                        ),
+                        ft.IconButton(ft.Icons.CLOSE, icon_size=18, on_click=self.limpiar_filtro_ia),
+                    ],
+                )
+            except Exception as ex:
+                self.banner_ia.visible = False
+                self.mostrar_mensaje(f"Error buscando equivalente: {ex}", ft.Colors.RED_700)
+            finally:
+                self.renderizar_lista()
+
+        threading.Thread(target=tarea_eq, daemon=True).start()
+##Parte 10 de 10: Búsqueda con IA, Renderizado de Lista, Interfaz y Arranque (~125 líneas)
+# --- PARTE 10: BÚSQUEDAS IA, RENDERIZADO Y ARRANQUE ---
     def actualizar_busqueda_texto(self, e):
         self.texto_busqueda = e.control.value.strip().lower()
         if not self.texto_busqueda:
@@ -903,7 +1215,7 @@ class AlmacenApp:
     def buscar_con_ia(self, e):
         consulta = self.txt_buscar.value.strip()
         if not consulta:
-            self.mostrar_mensaje("Escriba qué necesita buscar para consultar a la IA", ft.Colors.ORANGE_800)
+            self.mostrar_mensaje("Escriba o dicte qué necesita buscar", ft.Colors.ORANGE_800)
             return
         api_key = self.config.get("api_key", "").strip()
         if not api_key:
@@ -919,7 +1231,7 @@ class AlmacenApp:
         self.banner_ia.content = ft.Row(
             controls=[
                 ft.ProgressRing(width=16, height=16, stroke_width=2),
-                ft.Text("Analizando inventario con Gemini IA...", size=13),
+                ft.Text("Analizando líneas, operaciones e inventario...", size=13),
             ]
         )
         self.page.update()
@@ -931,7 +1243,12 @@ class AlmacenApp:
                 self.banner_ia.content = ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
-                        ft.Text(f"IA: {resultado.explicacion}", size=12, expand=True, color=ft.Colors.INDIGO_900),
+                        ft.Text(
+                            f"IA: {resultado.explicacion}",
+                            size=12,
+                            expand=True,
+                            color=ft.Colors.ON_PRIMARY_CONTAINER,
+                        ),
                         ft.IconButton(ft.Icons.CLOSE, icon_size=18, on_click=self.limpiar_filtro_ia),
                     ],
                 )
@@ -944,8 +1261,7 @@ class AlmacenApp:
                 self.renderizar_lista()
 
         threading.Thread(target=tarea_ia, daemon=True).start()
-##Parte 6 de 6: Renderizado de lista, Interfaz principal y Arranque
-    # --- Renderizado General ---
+
     def renderizar_lista(self):
         self.lista_componentes.controls.clear()
         filtrados = []
@@ -955,14 +1271,19 @@ class AlmacenApp:
                 if item.get("id") not in self.ids_filtrados_ia:
                     continue
             else:
-                if self.categoria_actual != "Todas" and item.get("categoria") != self.categoria_actual:
+                if self.categoria_actual == "Por resurtir":
+                    if int(item.get("stock", 0)) > int(item.get("stock_minimo", 1)):
+                        continue
+                elif self.categoria_actual != "Todas" and item.get("categoria") != self.categoria_actual:
                     continue
+
                 if self.texto_busqueda:
                     blob = " ".join(
                         [
                             str(item.get("codigo", "")),
                             str(item.get("nombre", "")),
                             str(item.get("ubicacion", "")),
+                            str(item.get("funcionamiento", "")),
                             str(item.get("notas", "")),
                             str(item.get("categoria", "")),
                         ]
@@ -981,8 +1302,8 @@ class AlmacenApp:
                     content=ft.Column(
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Icon(ft.Icons.SEARCH_OFF, size=48, color=ft.Colors.GREY_400),
-                            ft.Text("No se encontraron componentes", color=ft.Colors.GREY_600),
+                            ft.Icon(ft.Icons.SEARCH_OFF, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("No se encontraron componentes", color=ft.Colors.ON_SURFACE_VARIANT),
                         ],
                     ),
                 )
@@ -994,6 +1315,7 @@ class AlmacenApp:
                     on_stock=self.cambiar_stock,
                     on_editar=self.abrir_modal_edicion,
                     on_borrar=self.solicitar_borrado,
+                    on_equivalente=self.ejecutar_busqueda_equivalente,
                 )
                 self.lista_componentes.controls.append(tarjeta)
 
@@ -1006,20 +1328,35 @@ class AlmacenApp:
             bgcolor=ft.Colors.BLUE_800,
             actions=[
                 ft.IconButton(
-                    ft.Icons.AUTO_AWESOME,
+                    ft.Icons.BRIGHTNESS_6,
                     icon_color=ft.Colors.WHITE,
-                    tooltip="Alta rápida con IA",
-                    on_click=self.abrir_modal_rapido_ia,
+                    tooltip="Tema Claro / Oscuro / Sistema",
+                    on_click=self.alternar_tema,
                 ),
-                    ft.IconButton(ft.Icons.BRIGHTNESS_6, icon_color=ft.Colors.WHITE, tooltip="Cambiar tema", on_click=self.alternar_tema),
+                ft.IconButton(ft.Icons.SETTINGS, icon_color=ft.Colors.WHITE, on_click=self.abrir_modal_api),
             ],
         )
 
-        self.page.floating_action_button = ft.FloatingActionButton(
-            icon=ft.Icons.ADD,
-            bgcolor=ft.Colors.BLUE_700,
-            foreground_color=ft.Colors.WHITE,
-            on_click=lambda e: self.abrir_modal_edicion(None),
+        self.page.floating_action_button = ft.Column(
+            tight=True,
+            horizontal_alignment=ft.CrossAxisAlignment.END,
+            spacing=12,
+            controls=[
+                ft.FloatingActionButton(
+                    icon=ft.Icons.AUTO_AWESOME,
+                    bgcolor=ft.Colors.INDIGO_600,
+                    foreground_color=ft.Colors.WHITE,
+                    tooltip="Alta rápida IA (Voz / Foto)",
+                    on_click=self.abrir_modal_rapido_ia,
+                ),
+                ft.FloatingActionButton(
+                    icon=ft.Icons.ADD,
+                    bgcolor=ft.Colors.BLUE_700,
+                    foreground_color=ft.Colors.WHITE,
+                    tooltip="Agregar manual",
+                    on_click=lambda e: self.abrir_modal_edicion(None),
+                ),
+            ],
         )
 
         self.page.add(
@@ -1029,7 +1366,7 @@ class AlmacenApp:
                 controls=[
                     ft.Container(
                         padding=ft.Padding.all(12),
-                        bgcolor=ft.Colors.WHITE,
+                        bgcolor=ft.Colors.SURFACE,
                         content=ft.Row(controls=[self.txt_buscar, self.btn_ia], spacing=8),
                     ),
                     self.banner_ia,
