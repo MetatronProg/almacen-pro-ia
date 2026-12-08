@@ -5,6 +5,7 @@ description = "Buscador Inteligente de Almacen con IA"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.1.3",
+    "flet-camera",
     "google-genai>=2.33.0",
     "pydantic>=2.0.0",
     "certifi>=2024.0.0",
@@ -21,5 +22,6 @@ company = "Mantenimiento"
 "android.permission.CAMERA" = true
 "android.permission.RECORD_AUDIO" = true
 "android.permission.READ_MEDIA_IMAGES" = true
+"android.permission.READ_MEDIA_VIDEO" = true
 "android.permission.READ_EXTERNAL_STORAGE" = true
 "android.permission.WRITE_EXTERNAL_STORAGE" = true
