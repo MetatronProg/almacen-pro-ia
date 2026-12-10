@@ -1,11 +1,14 @@
-##Parte 1 de 10: Importaciones, Rutas, Aprendizaje de Líneas/Operaciones y Persistencia}
+##Parte 1 de 10: Importaciones, Rutas, Aprendizaje y Persistencia (~90 líneas)
+# --- PARTE 1: IMPORTACIONES Y PERSISTENCIA ---
 import asyncio
 import csv
+import importlib
 import json
 import mimetypes
 import os
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime
 import certifi
@@ -13,6 +16,13 @@ import flet as ft
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+
+try:
+    fc = importlib.import_module("flet_camera")
+    TIENE_CAMARA_NATIVA = True
+except Exception:
+    fc = None
+    TIENE_CAMARA_NATIVA = False
 
 # Configurar certificados SSL para Android (Google GenAI)
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -38,11 +48,9 @@ CATEGORIAS_BASE = [
     "Herramientas y consumibles",
 ]
 
-
 class ResultadoBusquedaIA(BaseModel):
     ids_relevantes: list[str]
     explicacion: str
-
 
 class ComponenteGeneradoIA(BaseModel):
     codigo: str
@@ -54,10 +62,8 @@ class ComponenteGeneradoIA(BaseModel):
     funcionamiento: str
     notas: str
 
-
 class ListaComponentesIA(BaseModel):
     componentes: list[ComponenteGeneradoIA]
-
 
 def cargar_json(ruta: str, defecto):
     if os.path.exists(ruta):
@@ -68,7 +74,6 @@ def cargar_json(ruta: str, defecto):
             pass
     return defecto
 
-
 def guardar_json(ruta: str, datos):
     try:
         tmp_file = ruta + ".tmp"
@@ -78,30 +83,23 @@ def guardar_json(ruta: str, datos):
     except Exception as e:
         print(f"Error guardando {ruta}: {e}")
 
-
 def cargar_config() -> dict:
     return cargar_json(CONFIG_FILE, {"api_key": "", "tema": "system"})
 
-
 def guardar_config(config: dict):
     guardar_json(CONFIG_FILE, config)
-
 
 def cargar_inventario() -> list[dict]:
     datos = cargar_json(INVENTARIO_FILE, [])
     return datos if isinstance(datos, list) else []
 
-
 def guardar_inventario(inventario: list[dict]):
     guardar_json(INVENTARIO_FILE, inventario)
-
 
 def cargar_aprendizaje() -> dict:
     return cargar_json(APRENDIZAJE_FILE, {"ejemplos": [], "reglas": []})
 
-
 def registrar_aprendizaje(codigo: str, nombre: str, categoria: str, funcionamiento: str = "", notas: str = ""):
-    """Guarda patrones de clasificación y aplicación en líneas/operaciones para mejorar a la IA."""
     if not nombre or categoria in ("Todas", "Por resurtir"):
         return
     memoria = cargar_aprendizaje()
@@ -118,7 +116,6 @@ def registrar_aprendizaje(codigo: str, nombre: str, categoria: str, funcionamien
     memoria["ejemplos"] = ejemplos[:60]
     guardar_json(APRENDIZAJE_FILE, memoria)
 
-
 def obtener_contexto_aprendido() -> str:
     memoria = cargar_aprendizaje()
     ejemplos = memoria.get("ejemplos", [])[:40]
@@ -129,7 +126,12 @@ def obtener_contexto_aprendido() -> str:
         uso = f" | Uso en planta: {e['funcionamiento']}" if e.get("funcionamiento") else ""
         lineas.append(f"- '{e['nombre']}' (Cod: {e['codigo']}) -> Familia: {e['categoria']}{uso}")
     return "\nConocimiento aprendido de este almacén, sus líneas y operaciones:\n" + "\n".join(lineas) + "\n"
-##Parte 2 de 10: Funciones de Gemini IA (Sugerencias por Línea/Operación, Equivalentes y Alta Multimodal)
+##Parte 2 de 10: Gemini IA (Búsqueda, Equivalentes y Análisis Multimodal de Fotos + Videos 30s) (~95 líneas)
+# --- PARTE 2: GEMINI IA MULTIMODAL (FOTO, VIDEO Y VOZ) ---
+def es_archivo_video(ruta: str) -> bool:
+    ext = os.path.splitext(ruta)[1].lower()
+    return ext in (".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp")
+
 def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> ResultadoBusquedaIA:
     client = genai.Client(api_key=api_key)
     resumen_inv = [
@@ -152,9 +154,9 @@ def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> 
         f"Inventario disponible (JSON): {json.dumps(resumen_inv, ensure_ascii=False)}\n"
         "Instrucciones:\n"
         "1. Si el usuario pide sugerencias para una línea, estación u operación (OP), revisa primero el campo "
-        "'funcionamiento' (donde dice en qué línea/OP se usa y con cuáles otras es compatible) y el conocimiento aprendido.\n"
+        "'funcionamiento' y el conocimiento aprendido.\n"
         "2. Devuelve los IDs de los componentes que apliquen directa o funcionalmente.\n"
-        "3. Da una explicación clara y práctica en español indicando qué componente usar, su stock y por qué es compatible."
+        "3. Da una explicación clara y práctica en español."
     )
     resp = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -166,7 +168,6 @@ def consultar_gemini_ia(api_key: str, consulta: str, inventario: list[dict]) -> 
         ),
     )
     return ResultadoBusquedaIA.model_validate_json(resp.text)
-
 
 def buscar_equivalente_ia(api_key: str, item_agotado: dict, inventario: list[dict]) -> ResultadoBusquedaIA:
     client = genai.Client(api_key=api_key)
@@ -188,8 +189,7 @@ def buscar_equivalente_ia(api_key: str, item_agotado: dict, inventario: list[dic
         "El siguiente componente se quedó en STOCK 0 y se requiere un reemplazo funcional:\n"
         f"Componente agotado: {json.dumps(item_agotado, ensure_ascii=False)}\n"
         f"Componentes con stock disponible (>0): {json.dumps(disponibles, ensure_ascii=False)}\n"
-        "Selecciona los IDs de posibles sustitutos compatibles (considerando voltaje, función, medida y el campo "
-        "'funcionamiento' sobre líneas/operaciones compatibles) y explica brevemente qué considerar al instalarlo."
+        "Selecciona los IDs de posibles sustitutos compatibles y explica brevemente qué considerar al instalarlo."
     )
     resp = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -202,8 +202,7 @@ def buscar_equivalente_ia(api_key: str, item_agotado: dict, inventario: list[dic
     )
     return ResultadoBusquedaIA.model_validate_json(resp.text)
 
-
-def generar_componentes_con_ia(api_key: str, instruccion: str, ruta_imagen: str = "") -> list[ComponenteGeneradoIA]:
+def generar_componentes_con_ia(api_key: str, instruccion: str, ruta_media: str = "") -> list[ComponenteGeneradoIA]:
     client = genai.Client(api_key=api_key)
     familias_validas = [c for c in CATEGORIAS_BASE if c not in ("Todas", "Por resurtir")]
     contexto = obtener_contexto_aprendido()
@@ -212,47 +211,77 @@ def generar_componentes_con_ia(api_key: str, instruccion: str, ruta_imagen: str 
         "Eres un experto en gestión de almacén industrial y mantenimiento de líneas de producción.\n"
         f"Familias permitidas (DEBES elegir exactamente una): {familias_validas}.\n"
         f"{contexto}"
-        f"Instrucción o dictado del usuario: '{instruccion or 'Analiza la imagen adjunta y extrae los datos del componente'}'.\n"
-        "Si hay una imagen adjunta (etiqueta, caja, placa de datos o pieza), lee todos los códigos, marcas, "
-        "modelos, voltajes, presiones o especificaciones visibles.\n"
+        f"Instrucción o dictado del usuario: '{instruccion or 'Analiza la imagen o video adjunto y extrae los datos'}'.\n"
+        "Si hay una foto o video adjunto (etiqueta, placa de datos, pieza o secuencia con narración de voz), "
+        "lee todos los códigos, marcas, modelos, voltajes y escucha lo que el usuario explica.\n"
         "Extrae uno o varios componentes:\n"
         "- codigo: número de parte, modelo o SKU exacto.\n"
         "- nombre: nombre técnico claro del componente.\n"
-        "- categoria: una de las familias permitidas respetando el criterio aprendido del almacén.\n"
+        "- categoria: una de las familias permitidas respetando el criterio aprendido.\n"
         "- ubicacion: ubicación física si se menciona, o ''.\n"
         "- stock: cantidad entera (por defecto 1).\n"
         "- stock_minimo: punto de reorden sugerido (por defecto 1).\n"
-        "- funcionamiento: en qué línea(s) y operación(es) (OP) se utiliza y con cuáles otras es compatible según lo indicado o aprendido.\n"
-        "- notas: especificaciones técnicas clave extraídas del texto o de la foto.\n"
+        "- funcionamiento: línea(s) y operación(es) (OP) donde se usa o es compatible.\n"
+        "- notas: especificaciones técnicas clave extraídas.\n"
     )
 
     contenidos = [prompt]
-    if ruta_imagen and os.path.exists(ruta_imagen):
-        mime_type, _ = mimetypes.guess_type(ruta_imagen)
-        mime_type = mime_type or "image/jpeg"
-        with open(ruta_imagen, "rb") as f:
-            img_bytes = f.read()
-        contenidos.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+    archivo_subido = None
 
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=contenidos,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ListaComponentesIA,
-            temperature=0.1,
-        ),
-    )
-    resultado = ListaComponentesIA.model_validate_json(resp.text)
-    return resultado.componentes
-##Parte 3 de 10: Tarjetas Visuales (Mostrando Líneas/Operaciones, Modo Oscuro y Stock Mínimo)
+    try:
+        if ruta_media and os.path.exists(ruta_media):
+            if es_archivo_video(ruta_media):
+                archivo_subido = client.files.upload(file=ruta_media)
+                intentos = 0
+                while archivo_subido.state.name == "PROCESSING" and intentos < 30:
+                    time.sleep(1.5)
+                    archivo_subido = client.files.get(name=archivo_subido.name)
+                    intentos += 1
+                contenidos.append(archivo_subido)
+            else:
+                mime_type, _ = mimetypes.guess_type(ruta_media)
+                mime_type = mime_type or "image/jpeg"
+                with open(ruta_media, "rb") as f:
+                    img_bytes = f.read()
+                contenidos.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contenidos,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ListaComponentesIA,
+                temperature=0.1,
+            ),
+        )
+        resultado = ListaComponentesIA.model_validate_json(resp.text)
+        return resultado.componentes
+    finally:
+        if archivo_subido:
+            try:
+                client.files.delete(name=archivo_subido.name)
+            except Exception:
+                pass
+##Parte 3 de 10: Tarjetas Visuales (con soporte para foto o icono de video) (~105 líneas)
+# --- PARTE 3: TARJETAS VISUALES ---
 def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar, on_equivalente) -> ft.Card:
-    ruta_img = it.get("imagen", "")
-    tiene_img = bool(ruta_img and os.path.exists(ruta_img))
-    miniatura = (
-        ft.Image(src=ruta_img, width=64, height=64, fit=ft.BoxFit.COVER, border_radius=8)
-        if tiene_img
-        else ft.Container(
+    ruta_media = it.get("imagen", "")
+    tiene_media = bool(ruta_media and os.path.exists(ruta_media))
+    es_video = tiene_media and es_archivo_video(ruta_media)
+
+    if tiene_media and not es_video:
+        miniatura = ft.Image(src=ruta_media, width=64, height=64, fit=ft.BoxFit.COVER, border_radius=8)
+    elif es_video:
+        miniatura = ft.Container(
+            width=64,
+            height=64,
+            bgcolor=ft.Colors.INDIGO_900,
+            border_radius=8,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Icon(ft.Icons.VIDEOCAM, color=ft.Colors.WHITE, size=28),
+        )
+    else:
+        miniatura = ft.Container(
             width=64,
             height=64,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
@@ -260,13 +289,11 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar, on_equiva
             alignment=ft.Alignment.CENTER,
             content=ft.Icon(ft.Icons.MEMORY, color=ft.Colors.PRIMARY),
         )
-    )
 
     stock_actual = int(it.get("stock", 0))
     stock_min = int(it.get("stock_minimo", 1))
     es_agotado = stock_actual == 0
     es_bajo = stock_actual <= stock_min
-
     color_stock = ft.Colors.RED_600 if es_bajo else ft.Colors.GREEN_600
 
     badges = [
@@ -437,7 +464,8 @@ def crear_tarjeta_componente(it: dict, on_stock, on_editar, on_borrar, on_equiva
             ),
         ),
     )
-##Parte 4 de 10: Inicio de AlmacenApp, Controles y Modales 1 y 2
+##Parte 4 de 10: Inicio de AlmacenApp, Controles Base y Visor de Cámara en Vivo (~95 líneas)
+# --- PARTE 4: INICIO DE APP Y CONTROLES ---
 class AlmacenApp:
     def __init__(self, page: ft.Page):
         self.page = page
@@ -450,6 +478,9 @@ class AlmacenApp:
         self.ruta_imagen_ia = ""
         self.id_en_edicion = None
         self.id_a_eliminar = None
+        self.destino_camara = "edicion"
+        self.grabando_video = False
+        self.camara_ctrl = None
 
         self.configurar_pagina()
         self.crear_controles()
@@ -524,8 +555,8 @@ class AlmacenApp:
             spacing=10,
             padding=ft.Padding.all(12),
         )
-##Parte 5 de 10: Modales (API Key, Edición con Funcionamiento, Borrado y Alta Rápida IA)
-# --- SECCIÓN DE MODALES ---
+##Parte 5 de 10: Modales (API Key, Edición con Botón Cámara/Galería, Borrado, Alta Rápida IA y Modal Cámara) (~115 líneas)
+# --- PARTE 5: MODALES Y VISOR DE CÁMARA ---
     def crear_modales(self):
         self.txt_api_key = ft.TextField(
             label="Google Gemini API Key",
@@ -587,10 +618,10 @@ class AlmacenApp:
         )
         self.txt_funcionamiento = ft.TextField(
             label="Notas de funcionamiento (Líneas y Operaciones)",
-            hint_text="Ej: Se usa en OP 20 Línea 3. Funcional también en OP 40 Línea 1 y Línea 2.",
+            hint_text="Ej: Se usa en OP 20 Línea 3. Funcional también en OP 40 Línea 1.",
             multiline=True,
             min_lines=2,
-            max_lines=4,
+            max_lines=3,
             dense=True,
         )
         self.txt_notas = ft.TextField(
@@ -600,9 +631,9 @@ class AlmacenApp:
             max_lines=3,
             dense=True,
         )
-        self.lbl_imagen_estado = ft.Text("Sin imagen", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.lbl_imagen_estado = ft.Text("Sin foto", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.img_preview = ft.Image(
-            src="", width=90, height=90, fit=ft.BoxFit.COVER, visible=False, border_radius=8
+            src="", width=85, height=85, fit=ft.BoxFit.COVER, visible=False, border_radius=8
         )
 
         self.dlg_edicion = ft.AlertDialog(
@@ -623,17 +654,22 @@ class AlmacenApp:
                         self.txt_funcionamiento,
                         self.txt_notas,
                         ft.Row(
+                            spacing=6,
+                            wrap=True,
                             controls=[
                                 ft.Button(
-                                    "Cámara / Galería",
+                                    "Cámara",
                                     icon=ft.Icons.CAMERA_ALT,
+                                    on_click=lambda e: self.page.run_task(self.abrir_camara_en_vivo, "edicion"),
+                                ),
+                                ft.OutlinedButton(
+                                    "Galería",
+                                    icon=ft.Icons.PHOTO_LIBRARY,
                                     on_click=self.seleccionar_imagen,
                                 ),
-                                self.lbl_imagen_estado,
                             ],
-                            wrap=True,
                         ),
-                        self.img_preview,
+                        ft.Row(controls=[self.img_preview, self.lbl_imagen_estado], spacing=8),
                     ],
                 ),
             ),
@@ -660,20 +696,20 @@ class AlmacenApp:
 
         self.txt_prompt_ia = ft.TextField(
             label="Dictar por voz o escribir (incluye línea/OP)",
-            hint_text="Ej: Sensor Omron E2E-X5ME1, 3 pzas en rack B, usado en OP 10 línea 2 y compatible con línea 4",
+            hint_text="Ej: Sensor Omron E2E-X5ME1, 3 pzas en rack B, OP 10 línea 2",
             multiline=True,
             min_lines=2,
-            max_lines=4,
+            max_lines=3,
         )
-        self.lbl_foto_ia = ft.Text("Sin foto de etiqueta", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.lbl_foto_ia = ft.Text("Sin foto/video", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.img_preview_ia = ft.Image(
-            src="", width=90, height=90, fit=ft.BoxFit.COVER, visible=False, border_radius=8
+            src="", width=85, height=85, fit=ft.BoxFit.COVER, visible=False, border_radius=8
         )
         self.progreso_creacion_ia = ft.Row(
             visible=False,
             controls=[
                 ft.ProgressRing(width=18, height=18, stroke_width=2),
-                ft.Text("Analizando y aprendiendo datos...", size=13),
+                ft.Text("Analizando foto/video con Gemini IA...", size=13),
             ],
         )
         self.btn_generar_ia = ft.Button(
@@ -685,7 +721,7 @@ class AlmacenApp:
         )
         self.dlg_rapido_ia = ft.AlertDialog(
             modal=True,
-            title=ft.Text("Alta Rápida IA (Voz / Foto)"),
+            title=ft.Text("Alta Rápida IA (Cámara / Video / Voz)"),
             content=ft.Container(
                 width=360,
                 content=ft.Column(
@@ -694,23 +730,28 @@ class AlmacenApp:
                     spacing=10,
                     controls=[
                         ft.Text(
-                            "Dicta o adjunta foto de la etiqueta. Menciona en qué línea/operación se usa para que la IA lo aprenda:",
+                            "Toma foto o graba un video corto (hasta 30s) explicando el componente, línea y OP:",
                             size=12,
                             color=ft.Colors.ON_SURFACE_VARIANT,
                         ),
                         self.txt_prompt_ia,
                         ft.Row(
+                            spacing=6,
+                            wrap=True,
                             controls=[
                                 ft.Button(
-                                    "Foto / Etiqueta",
-                                    icon=ft.Icons.CAMERA_ALT,
+                                    "Cámara / Video 30s",
+                                    icon=ft.Icons.VIDEOCAM,
+                                    on_click=lambda e: self.page.run_task(self.abrir_camara_en_vivo, "ia"),
+                                ),
+                                ft.OutlinedButton(
+                                    "Galería",
+                                    icon=ft.Icons.FOLDER_OPEN,
                                     on_click=self.seleccionar_imagen_ia,
                                 ),
-                                self.lbl_foto_ia,
                             ],
-                            wrap=True,
                         ),
-                        self.img_preview_ia,
+                        ft.Row(controls=[self.img_preview_ia, self.lbl_foto_ia], spacing=8),
                         self.progreso_creacion_ia,
                     ],
                 ),
@@ -720,8 +761,187 @@ class AlmacenApp:
                 self.btn_generar_ia,
             ],
         )
-##Parte 6 de 10: Menú Lateral, Tema y Exportación a CSV (~115 líneas)
-# --- PARTE 6: MENÚ LATERAL, TEMA Y EXPORTAR CSV ---
+
+        # 5. Modal Visor de Cámara en Vivo (Foto y Video max 30s)
+        self.lbl_estado_camara = ft.Text("Listo para capturar", size=13, weight=ft.FontWeight.BOLD)
+        self.contenedor_visor_camara = ft.Container(
+            width=320,
+            height=340,
+            bgcolor=ft.Colors.BLACK,
+            border_radius=12,
+            alignment=ft.Alignment.CENTER,
+        )
+        self.btn_capturar_foto = ft.Button(
+            "Foto",
+            icon=ft.Icons.CAMERA_ALT,
+            bgcolor=ft.Colors.BLUE_700,
+            color=ft.Colors.WHITE,
+            on_click=self.capturar_foto_camara,
+        )
+        self.btn_grabar_video = ft.Button(
+            "Grabar 30s",
+            icon=ft.Icons.FIBER_MANUAL_RECORD,
+            bgcolor=ft.Colors.RED_700,
+            color=ft.Colors.WHITE,
+            on_click=self.alternar_grabacion_video,
+        )
+        self.dlg_camara = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Cámara Almacén IA"),
+            content=ft.Column(
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=8,
+                controls=[
+                    self.contenedor_visor_camara,
+                    self.lbl_estado_camara,
+                ],
+            ),
+            actions=[
+                ft.TextButton("Cerrar", on_click=self.cerrar_camara_en_vivo),
+                self.btn_capturar_foto,
+                self.btn_grabar_video,
+            ],
+        )
+##Parte 6 de 10: Lógica de Cámara en Vivo (Foto y Grabación automática de máximo 30s) (~105 líneas)
+# --- PARTE 6: CONTROL DE CÁMARA EN VIVO Y VIDEO 30S ---
+    async def abrir_camara_en_vivo(self, destino: str):
+        self.destino_camara = destino
+        if not TIENE_CAMARA_NATIVA:
+            self.mostrar_mensaje("Cámara nativa solo en Android; abriendo selector de archivos...", ft.Colors.BLUE_700)
+            if destino == "ia":
+                await self.seleccionar_imagen_ia(None)
+            else:
+                await self.seleccionar_imagen(None)
+            return
+
+        try:
+            self.grabando_video = False
+            self.lbl_estado_camara.value = "Iniciando cámara..."
+            self.lbl_estado_camara.color = ft.Colors.ON_SURFACE
+            self.btn_grabar_video.text = "Grabar 30s"
+            self.btn_grabar_video.bgcolor = ft.Colors.RED_700
+            self.btn_capturar_foto.disabled = False
+
+            self.camara_ctrl = fc.Camera(
+                preview_enabled=True,
+                expand=True,
+            )
+            self.contenedor_visor_camara.content = self.camara_ctrl
+
+            if self.dlg_camara not in self.page.overlay:
+                self.page.overlay.append(self.dlg_camara)
+            self.dlg_camara.open = True
+            self.page.update()
+
+            camaras = await self.camara_ctrl.get_available_cameras()
+            if camaras:
+                trasera = next((c for c in camaras if "back" in str(c.lens_direction).lower()), camaras[0])
+                await self.camara_ctrl.initialize(
+                    description=trasera,
+                    resolution_preset=fc.ResolutionPreset.MEDIUM,
+                    enable_audio=True,
+                )
+                self.lbl_estado_camara.value = "Cámara lista (Foto o Video máx. 30s)"
+                self.page.update()
+            else:
+                self.lbl_estado_camara.value = "No se detectó cámara en el dispositivo"
+                self.page.update()
+        except Exception as ex:
+            self.dlg_camara.open = False
+            self.page.update()
+            self.mostrar_mensaje(f"No se pudo abrir cámara ({ex}), usando galería...", ft.Colors.ORANGE_800)
+            if destino == "ia":
+                await self.seleccionar_imagen_ia(None)
+            else:
+                await self.seleccionar_imagen(None)
+
+    async def cerrar_camara_en_vivo(self, e=None):
+        if self.grabando_video and self.camara_ctrl:
+            try:
+                await self.camara_ctrl.stop_video_recording()
+            except Exception:
+                pass
+        self.grabando_video = False
+        self.dlg_camara.open = False
+        self.page.update()
+
+    def asignar_archivo_capturado(self, ruta_guardada: str, es_vid: bool = False):
+        nombre_corto = os.path.basename(ruta_guardada)
+        if self.destino_camara == "ia":
+            self.ruta_imagen_ia = ruta_guardada
+            self.lbl_foto_ia.value = f"{'Video 30s' if es_vid else 'Foto'} listo: {nombre_corto}"
+            self.lbl_foto_ia.color = ft.Colors.GREEN_600
+            self.img_preview_ia.src = ruta_guardada
+            self.img_preview_ia.visible = not es_vid
+        else:
+            self.ruta_imagen_temporal = ruta_guardada
+            self.lbl_imagen_estado.value = f"{'Video' if es_vid else 'Foto'} capturado: {nombre_corto}"
+            self.lbl_imagen_estado.color = ft.Colors.GREEN_600
+            self.img_preview.src = ruta_guardada
+            self.img_preview.visible = not es_vid
+
+    async def capturar_foto_camara(self, e):
+        if not self.camara_ctrl or self.grabando_video:
+            return
+        try:
+            self.lbl_estado_camara.value = "Capturando foto..."
+            self.page.update()
+            archivo = await self.camara_ctrl.take_picture()
+            ruta_origen = archivo.path if hasattr(archivo, "path") else str(archivo)
+            destino = os.path.join(IMG_DIR, f"foto_{uuid.uuid4().hex}.jpg")
+            shutil.copy2(ruta_origen, destino)
+            self.asignar_archivo_capturado(destino, es_vid=False)
+            await self.cerrar_camara_en_vivo()
+            self.mostrar_mensaje("Foto capturada correctamente", ft.Colors.GREEN_700)
+        except Exception as ex:
+            self.mostrar_mensaje(f"Error al tomar foto: {ex}", ft.Colors.RED_700)
+
+    async def alternar_grabacion_video(self, e):
+        if not self.camara_ctrl:
+            return
+        if not self.grabando_video:
+            try:
+                await self.camara_ctrl.start_video_recording()
+                self.grabando_video = True
+                self.btn_capturar_foto.disabled = True
+                self.btn_grabar_video.text = "Detener"
+                self.btn_grabar_video.bgcolor = ft.Colors.AMBER_800
+                self.page.update()
+                self.page.run_task(self.temporizador_video_30s)
+            except Exception as ex:
+                self.mostrar_mensaje(f"Error iniciando video: {ex}", ft.Colors.RED_700)
+        else:
+            await self.finalizar_grabacion_video()
+
+    async def temporizador_video_30s(self):
+        for seg in range(1, 31):
+            if not self.grabando_video:
+                return
+            self.lbl_estado_camara.value = f"Grabando video... {seg}s / 30s"
+            self.lbl_estado_camara.color = ft.Colors.RED_600
+            self.page.update()
+            await asyncio.sleep(1)
+        if self.grabando_video:
+            await self.finalizar_grabacion_video()
+
+    async def finalizar_grabacion_video(self):
+        if not self.grabando_video or not self.camara_ctrl:
+            return
+        self.grabando_video = False
+        try:
+            archivo = await self.camara_ctrl.stop_video_recording()
+            ruta_origen = archivo.path if hasattr(archivo, "path") else str(archivo)
+            destino = os.path.join(IMG_DIR, f"vid_{uuid.uuid4().hex}.mp4")
+            shutil.copy2(ruta_origen, destino)
+            self.asignar_archivo_capturado(destino, es_vid=True)
+            await self.cerrar_camara_en_vivo()
+            self.mostrar_mensaje("Video corto guardado listo para IA", ft.Colors.GREEN_700)
+        except Exception as ex:
+            await self.cerrar_camara_en_vivo()
+            self.mostrar_mensaje(f"Error al guardar video: {ex}", ft.Colors.RED_700)
+##Parte 7 de 10: Menú Lateral, Tema y Exportación a CSV (~105 líneas)
+# --- PARTE 7: MENÚ LATERAL, TEMA Y EXPORTACIÓN CSV ---
     def construir_drawer(self):
         items = [
             ft.Container(
@@ -764,7 +984,7 @@ class AlmacenApp:
         items.append(
             ft.ListTile(
                 leading=ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.INDIGO_500),
-                title=ft.Text("Alta rápida IA (Voz / Foto)"),
+                title=ft.Text("Alta rápida IA (Cámara / Video / Voz)"),
                 on_click=self.abrir_modal_rapido_ia,
             )
         )
@@ -840,8 +1060,8 @@ class AlmacenApp:
             self.mostrar_mensaje(f"CSV guardado en: {ruta_csv}", ft.Colors.GREEN_700)
         except Exception as ex:
             self.mostrar_mensaje(f"Error exportando CSV: {ex}", ft.Colors.RED_700)
-##Parte 7 de 10: Modal API Key, Vigilancia de Duplicados y Edición Manual (~125 líneas)
-# --- PARTE 7: API KEY, DUPLICADOS Y EDICIÓN MANUAL ---
+##Parte 8 de 10: Modal API Key, Vigilancia de Duplicados y Edición Manual (~120 líneas)
+# --- PARTE 8: API KEY, DUPLICADOS Y EDICIÓN MANUAL ---
     async def abrir_modal_api(self, e=None):
         await self.cerrar_drawer()
         self.txt_api_key.value = self.config.get("api_key", "")
@@ -890,22 +1110,24 @@ class AlmacenApp:
     async def seleccionar_imagen(self, e):
         archivos = await self.file_picker.pick_files(
             allow_multiple=False,
-            file_type=ft.FilePickerFileType.IMAGE,
+            file_type=ft.FilePickerFileType.CUSTOM,
+            allowed_extensions=["jpg", "jpeg", "png", "webp", "mp4", "mov"],
         )
         if archivos and len(archivos) > 0 and archivos[0].path:
             origen = archivos[0].path
             ext = os.path.splitext(origen)[1] or ".jpg"
-            destino = os.path.join(IMG_DIR, f"img_{uuid.uuid4().hex}{ext}")
+            destino = os.path.join(IMG_DIR, f"media_{uuid.uuid4().hex}{ext}")
             try:
                 shutil.copy2(origen, destino)
                 self.ruta_imagen_temporal = destino
-                self.lbl_imagen_estado.value = f"Cargada: {archivos[0].name}"
+                es_vid = es_archivo_video(destino)
+                self.lbl_imagen_estado.value = f"Cargado: {archivos[0].name}"
                 self.lbl_imagen_estado.color = ft.Colors.GREEN_600
                 self.img_preview.src = destino
-                self.img_preview.visible = True
+                self.img_preview.visible = not es_vid
                 self.page.update()
             except Exception as ex:
-                self.mostrar_mensaje(f"Error al copiar imagen: {ex}", ft.Colors.RED_700)
+                self.mostrar_mensaje(f"Error al copiar archivo: {ex}", ft.Colors.RED_700)
 
     def abrir_modal_edicion(self, item: dict = None):
         self.txt_codigo.error_text = None
@@ -925,12 +1147,13 @@ class AlmacenApp:
             self.txt_notas.value = item.get("notas", "")
             self.ruta_imagen_temporal = item.get("imagen", "")
             if self.ruta_imagen_temporal and os.path.exists(self.ruta_imagen_temporal):
-                self.lbl_imagen_estado.value = "Imagen cargada"
+                es_vid = es_archivo_video(self.ruta_imagen_temporal)
+                self.lbl_imagen_estado.value = "Video adjunto" if es_vid else "Imagen cargada"
                 self.lbl_imagen_estado.color = ft.Colors.GREEN_600
                 self.img_preview.src = self.ruta_imagen_temporal
-                self.img_preview.visible = True
+                self.img_preview.visible = not es_vid
             else:
-                self.lbl_imagen_estado.value = "Sin imagen"
+                self.lbl_imagen_estado.value = "Sin foto"
                 self.lbl_imagen_estado.color = ft.Colors.ON_SURFACE_VARIANT
                 self.img_preview.visible = False
         else:
@@ -945,7 +1168,7 @@ class AlmacenApp:
             self.txt_funcionamiento.value = ""
             self.txt_notas.value = ""
             self.ruta_imagen_temporal = ""
-            self.lbl_imagen_estado.value = "Sin imagen"
+            self.lbl_imagen_estado.value = "Sin foto"
             self.lbl_imagen_estado.color = ft.Colors.ON_SURFACE_VARIANT
             self.img_preview.visible = False
 
@@ -1011,8 +1234,8 @@ class AlmacenApp:
         self.dlg_edicion.open = False
         self.renderizar_lista()
         self.mostrar_mensaje(msg, ft.Colors.GREEN_700)
-##Parte 8 de 10: Alta Rápida Multimodal con IA (Voz / Foto) (~110 líneas)
-# --- PARTE 8: ALTA RÁPIDA CON IA (VOZ Y FOTO) ---
+##Parte 9 de 10: Alta Rápida IA (Foto/Video/Voz), Borrado, Stock y Equivalentes (~130 líneas)
+# --- PARTE 9: ALTA RÁPIDA IA, BORRADO Y EQUIVALENTES ---
     async def abrir_modal_rapido_ia(self, e=None):
         await self.cerrar_drawer()
         api_key = self.config.get("api_key", "").strip()
@@ -1022,7 +1245,7 @@ class AlmacenApp:
             return
         self.txt_prompt_ia.value = ""
         self.ruta_imagen_ia = ""
-        self.lbl_foto_ia.value = "Sin foto de etiqueta"
+        self.lbl_foto_ia.value = "Sin foto/video"
         self.lbl_foto_ia.color = ft.Colors.ON_SURFACE_VARIANT
         self.img_preview_ia.visible = False
         self.progreso_creacion_ia.visible = False
@@ -1039,28 +1262,30 @@ class AlmacenApp:
     async def seleccionar_imagen_ia(self, e):
         archivos = await self.file_picker.pick_files(
             allow_multiple=False,
-            file_type=ft.FilePickerFileType.IMAGE,
+            file_type=ft.FilePickerFileType.CUSTOM,
+            allowed_extensions=["jpg", "jpeg", "png", "webp", "mp4", "mov"],
         )
         if archivos and len(archivos) > 0 and archivos[0].path:
             origen = archivos[0].path
             ext = os.path.splitext(origen)[1] or ".jpg"
-            destino = os.path.join(IMG_DIR, f"img_{uuid.uuid4().hex}{ext}")
+            destino = os.path.join(IMG_DIR, f"ia_{uuid.uuid4().hex}{ext}")
             try:
                 shutil.copy2(origen, destino)
                 self.ruta_imagen_ia = destino
-                self.lbl_foto_ia.value = f"Foto lista: {archivos[0].name}"
+                es_vid = es_archivo_video(destino)
+                self.lbl_foto_ia.value = f"{'Video' if es_vid else 'Foto'} listo: {archivos[0].name}"
                 self.lbl_foto_ia.color = ft.Colors.GREEN_600
                 self.img_preview_ia.src = destino
-                self.img_preview_ia.visible = True
+                self.img_preview_ia.visible = not es_vid
                 self.page.update()
             except Exception as ex:
-                self.mostrar_mensaje(f"Error al cargar foto: {ex}", ft.Colors.RED_700)
+                self.mostrar_mensaje(f"Error al cargar archivo: {ex}", ft.Colors.RED_700)
 
     def ejecutar_creacion_ia(self, e):
         instruccion = self.txt_prompt_ia.value.strip()
-        foto = self.ruta_imagen_ia
-        if not instruccion and not foto:
-            self.mostrar_mensaje("Dicta/escribe un componente o adjunta una foto", ft.Colors.ORANGE_800)
+        media = self.ruta_imagen_ia
+        if not instruccion and not media:
+            self.mostrar_mensaje("Dicta/escribe un componente o captura foto/video", ft.Colors.ORANGE_800)
             return
 
         api_key = self.config.get("api_key", "").strip()
@@ -1070,7 +1295,7 @@ class AlmacenApp:
 
         def tarea_generar():
             try:
-                nuevos = generar_componentes_con_ia(api_key, instruccion, foto)
+                nuevos = generar_componentes_con_ia(api_key, instruccion, media)
                 familias_validas = set(CATEGORIAS_BASE) - {"Todas", "Por resurtir"}
                 agregados = 0
                 duplicados = []
@@ -1084,7 +1309,7 @@ class AlmacenApp:
                         duplicados.append(cod)
                         continue
                     cat = comp.categoria if comp.categoria in familias_validas else CATEGORIAS_BASE[2]
-                    img_asignada = foto if idx == 0 else ""
+                    media_asignada = media if idx == 0 else ""
                     func_txt = comp.funcionamiento.strip()
                     notas_txt = comp.notas.strip()
                     item_data = {
@@ -1097,7 +1322,7 @@ class AlmacenApp:
                         "stock_minimo": max(0, int(comp.stock_minimo)),
                         "funcionamiento": func_txt,
                         "notas": notas_txt,
-                        "imagen": img_asignada,
+                        "imagen": media_asignada,
                     }
                     self.inventario.insert(0, item_data)
                     registrar_aprendizaje(cod, nom, cat, func_txt, notas_txt)
@@ -1131,8 +1356,7 @@ class AlmacenApp:
                 self.page.update()
 
         threading.Thread(target=tarea_generar, daemon=True).start()
-##Parte 9 de 10: Borrado, Control de Stock y Equivalentes IA (~85 líneas)
-# --- PARTE 9: BORRADO, STOCK Y EQUIVALENTES IA ---
+
     def solicitar_borrado(self, item_id: str):
         self.id_a_eliminar = item_id
         if self.dlg_borrar not in self.page.overlay:
@@ -1198,7 +1422,7 @@ class AlmacenApp:
                 self.renderizar_lista()
 
         threading.Thread(target=tarea_eq, daemon=True).start()
-##Parte 10 de 10: Búsqueda con IA, Renderizado de Lista, Interfaz y Arranque (~125 líneas)
+##Parte 10 de 10: Búsquedas IA, Renderizado de Lista, Interfaz y Arranque (~125 líneas)
 # --- PARTE 10: BÚSQUEDAS IA, RENDERIZADO Y ARRANQUE ---
     def actualizar_busqueda_texto(self, e):
         self.texto_busqueda = e.control.value.strip().lower()
@@ -1346,7 +1570,7 @@ class AlmacenApp:
                     icon=ft.Icons.AUTO_AWESOME,
                     bgcolor=ft.Colors.INDIGO_600,
                     foreground_color=ft.Colors.WHITE,
-                    tooltip="Alta rápida IA (Voz / Foto)",
+                    tooltip="Alta rápida IA (Cámara / Video / Voz)",
                     on_click=self.abrir_modal_rapido_ia,
                 ),
                 ft.FloatingActionButton(
@@ -1382,10 +1606,8 @@ class AlmacenApp:
         self.construir_drawer()
         self.renderizar_lista()
 
-
 def main(page: ft.Page):
     AlmacenApp(page)
-
 
 if __name__ == "__main__":
     ft.run(main)
