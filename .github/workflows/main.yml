@@ -1,0 +1,21 @@
+name: Generar Llave Fija
+
+on:
+  workflow_dispatch:
+
+jobs:
+  crear-keystore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Crear almacen.jks
+        run: |
+          keytool -genkey -v -keystore almacen.jks -keyalg RSA -keysize 2048 -validity 10000 -alias almacenkey -storepass 123456 -keypass 123456 -dname "CN=Almacen, OU=Mtto, O=Empresa, L=Saltillo, S=Coahuila, C=MX"
+          base64 almacen.jks > almacen_base64.txt
+
+      - name: Subir llave generada
+        uses: actions/upload-artifact@v4
+        with:
+          name: mi-llave-fija
+          path: |
+            almacen.jks
+            almacen_base64.txt
