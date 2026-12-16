@@ -36,11 +36,11 @@ jobs:
 
       - name: Restaurar llave de firma fija
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > almacen.jks
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$GITHUB_WORKSPACE/almacen.jks"
 
       - name: Compilar APK firmada
         run: |
-          flet build apk --yes --android-signing-key-store almacen.jks --android-signing-key-store-password 123456 --android-signing-key-password 123456 --android-signing-key-alias almacenkey
+          flet build apk --yes --android-signing-key-store "$GITHUB_WORKSPACE/almacen.jks" --android-signing-key-store-password 123456 --android-signing-key-password 123456 --android-signing-key-alias almacenkey
 
       - name: Subir APK como artefacto
         uses: actions/upload-artifact@v4
